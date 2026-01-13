@@ -1,4 +1,5 @@
 import argparse
+from transposer.io import load_audio, save_audio
 
 def main():
     parser = argparse.ArgumentParser(prog="transposer")
@@ -7,8 +8,11 @@ def main():
 
     args = parser.parse_args()
 
-    print(f"Input file: {args.input}")
-    print(f"Output file: {args.output}")
+    audio, sr = load_audio(args.input)
+    save_audio(args.output, audio, sr)
+
+    print(f"Loaded and saved audio at {sr} Hz")
+
 
 if __name__ == "__main__":
     main()
