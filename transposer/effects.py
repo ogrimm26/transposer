@@ -1,31 +1,66 @@
 import numpy as np
 
 
+# ============================================================
+# Utilities
+# ============================================================
+
 def semitones_to_ratio(semitones: float) -> float:
     return 2 ** (semitones / 12.0)
 
 
-def naive_transpose(audio: np.ndarray, semitones: float) -> np.ndarray:
-    """
-    Naive pitch shift by resampling.
-    This changes BOTH pitch and duration.
-    audio shape: (samples, channels)
-    """
-    ratio = semitones_to_ratio(semitones)
+def find_peaks(magnitude: np.ndarray):
+    peaks = []
+    for i in range(1, len(magnitude) - 1):
+        if magnitude[i] > magnitude[i - 1] and magnitude[i] > magnitude[i + 1]:
+            peaks.append(i)
+    return np.array(peaks, dtype=int)
 
-    num_samples, num_channels = audio.shape
+
+def spectral_flux(mag_prev: np.ndarray, mag_curr: np.ndarray):
+    diff = mag_curr - mag_prev
+    diff[diff < 0] = 0.0
+    return np.sum(diff)
+
+
+def resample_linear(audio: np.ndarray, target_length: int):
+    src_len, num_channels = audio.shape
+    src_pos = np.linspace(0, src_len - 1, target_length)
+
+    left = np.floor(src_pos).astype(int)
+    right = np.minimum(left + 1, src_len - 1)
+    frac = src_pos - left
+
+    out = np.zeros((target_length, num_channels), dtype=np.float32)
+    for ch in range(num_channels):
+        out[:, ch] = (
+            (1.0 - frac) * audio[left, ch]
+            + frac * audio[right, ch]
+        )
+
+    return out
+
+
+# ============================================================
+# Naive baselines (kept for comparison)
+# ============================================================
+
+def naive_transpose(audio: np.ndarray, semitones: float) -> np.ndarray:
+    ratio = semitones_to_ratio(semitones)
+    num_samples, _ = audio.shape
 
     indices = np.arange(0, num_samples, ratio)
     indices = indices[indices < num_samples].astype(int)
 
     return audio[indices, :]
 
-def time_stretch_ola(audio: np.ndarray, stretch: float, frame_size: int = 2048, hop_size: int = 512):
-    """
-    Time-stretch audio using simple overlap-add.
-    stretch > 1.0  => longer
-    stretch < 1.0  => shorter
-    """
+
+def time_stretch_ola(
+    audio: np.ndarray,
+    stretch: float,
+    frame_size: int = 2048,
+    hop_size: int = 512,
+):
     num_samples, num_channels = audio.shape
     window = np.hanning(frame_size)
 
@@ -50,19 +85,10 @@ def time_stretch_ola(audio: np.ndarray, stretch: float, frame_size: int = 2048, 
 
     return output
 
-def transpose_with_fixed_duration(audio: np.ndarray, semitones: float):
-    ratio = semitones_to_ratio(semitones)
 
-    # Step 1: pitch shift (changes duration)
-    pitched = naive_transpose(audio, semitones)
-
-    # Step 2: stretch back to original duration
-    stretch = len(audio) / len(pitched)
-    corrected = time_stretch_ola(pitched, stretch)
-
-    return corrected
-import numpy as np
-
+# ============================================================
+# STFT / ISTFT
+# ============================================================
 
 def stft(audio: np.ndarray, frame_size: int = 2048, hop_size: int = 512):
     num_samples, num_channels = audio.shape
@@ -81,8 +107,13 @@ def stft(audio: np.ndarray, frame_size: int = 2048, hop_size: int = 512):
     return np.array(frames), pad
 
 
-def istft(stft_data: np.ndarray, pad: int, frame_size: int = 2048, hop_size: int = 512):
-    num_frames, freq_bins, num_channels = stft_data.shape
+def istft(
+    stft_data: np.ndarray,
+    pad: int,
+    frame_size: int = 2048,
+    hop_size: int = 512,
+):
+    num_frames, _, num_channels = stft_data.shape
     window = np.hanning(frame_size)
 
     output_length = frame_size + hop_size * (num_frames - 1)
@@ -102,8 +133,12 @@ def istft(stft_data: np.ndarray, pad: int, frame_size: int = 2048, hop_size: int
     nonzero = window_sum > 1e-6
     output[nonzero] /= window_sum[nonzero, None]
 
-    # Remove padding
     return output[pad:-pad]
+
+
+# ============================================================
+# Phase Vocoder (time stretch + transient protection)
+# ============================================================
 
 def phase_vocoder_time_stretch(
     audio: np.ndarray,
@@ -125,27 +160,43 @@ def phase_vocoder_time_stretch(
     time_step = 1.0 / stretch
     frame_index = 0.0
 
+    TRANSIENT_THRESHOLD = 0.5 * np.mean(
+        np.sum(np.abs(stft_data), axis=1)
+    )
+
     while int(frame_index) < num_frames - 1:
         i = int(frame_index)
 
         mag = np.abs(stft_data[i])
         phase = np.angle(stft_data[i])
 
+        if i > 0:
+            prev_mag = np.abs(stft_data[i - 1])
+            flux = spectral_flux(prev_mag, mag)
+        else:
+            flux = 0.0
+
+        # ---- transient bypass ----
+        if flux > TRANSIENT_THRESHOLD:
+            output_frames.append(stft_data[i])
+            phase_acc = phase
+            last_phase = phase
+            frame_index += time_step
+            continue
+
         delta = phase - last_phase - omega * hop_size
         delta = np.mod(delta + np.pi, 2 * np.pi) - np.pi
         true_freq = omega + delta / hop_size
 
-        # ---- PHASE LOCKING ----
+        # ---- identity phase locking ----
         for ch in range(num_channels):
             peaks = find_peaks(mag[:, ch])
-
             if len(peaks) == 0:
                 continue
 
             for k in range(len(peaks)):
                 start = peaks[k]
                 end = peaks[k + 1] if k + 1 < len(peaks) else num_bins
-
                 phase_acc[start:end, ch] = (
                     phase_acc[peaks[k], ch]
                     + (phase[start:end, ch] - phase[peaks[k], ch])
@@ -157,8 +208,12 @@ def phase_vocoder_time_stretch(
         last_phase = phase
         frame_index += time_step
 
-    output_stft = np.array(output_frames)
-    return istft(output_stft, pad, frame_size, hop_size)
+    return istft(np.array(output_frames), pad, frame_size, hop_size)
+
+
+# ============================================================
+# Pitch shifting (final user-facing primitive)
+# ============================================================
 
 def phase_vocoder_pitch_shift(
     audio: np.ndarray,
@@ -166,13 +221,8 @@ def phase_vocoder_pitch_shift(
     frame_size: int = 2048,
     hop_size: int = 512,
 ):
-    """
-    Pitch shift using phase vocoder.
-    Preserves duration.
-    """
     ratio = semitones_to_ratio(semitones)
 
-    # Step 1: time-stretch by inverse ratio
     stretched = phase_vocoder_time_stretch(
         audio,
         stretch=1.0 / ratio,
@@ -180,21 +230,4 @@ def phase_vocoder_pitch_shift(
         hop_size=hop_size,
     )
 
-    # Step 2: resample back to original length
-    num_samples = audio.shape[0]
-    indices = np.linspace(0, len(stretched) - 1, num_samples).astype(int)
-
-    return stretched[indices, :]
-
-def find_peaks(magnitude: np.ndarray):
-    """
-    Simple peak picker.
-    Returns indices of local maxima.
-    """
-    peaks = []
-    for i in range(1, len(magnitude) - 1):
-        if magnitude[i] > magnitude[i - 1] and magnitude[i] > magnitude[i + 1]:
-            peaks.append(i)
-    return np.array(peaks, dtype=int)
-
-
+    return resample_linear(stretched, audio.shape[0])
