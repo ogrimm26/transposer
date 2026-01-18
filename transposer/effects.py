@@ -105,4 +105,96 @@ def istft(stft_data: np.ndarray, pad: int, frame_size: int = 2048, hop_size: int
     # Remove padding
     return output[pad:-pad]
 
+def phase_vocoder_time_stretch(
+    audio: np.ndarray,
+    stretch: float,
+    frame_size: int = 2048,
+    hop_size: int = 512,
+):
+    stft_data, pad = stft(audio, frame_size, hop_size)
+    num_frames, num_bins, num_channels = stft_data.shape
+
+    omega = 2 * np.pi * np.arange(num_bins) / frame_size
+    omega = omega[:, None]
+
+    phase_acc = np.angle(stft_data[0])
+    last_phase = np.angle(stft_data[0])
+
+    output_frames = []
+
+    time_step = 1.0 / stretch
+    frame_index = 0.0
+
+    while int(frame_index) < num_frames - 1:
+        i = int(frame_index)
+
+        mag = np.abs(stft_data[i])
+        phase = np.angle(stft_data[i])
+
+        delta = phase - last_phase - omega * hop_size
+        delta = np.mod(delta + np.pi, 2 * np.pi) - np.pi
+        true_freq = omega + delta / hop_size
+
+        # ---- PHASE LOCKING ----
+        for ch in range(num_channels):
+            peaks = find_peaks(mag[:, ch])
+
+            if len(peaks) == 0:
+                continue
+
+            for k in range(len(peaks)):
+                start = peaks[k]
+                end = peaks[k + 1] if k + 1 < len(peaks) else num_bins
+
+                phase_acc[start:end, ch] = (
+                    phase_acc[peaks[k], ch]
+                    + (phase[start:end, ch] - phase[peaks[k], ch])
+                )
+
+        phase_acc += true_freq * hop_size * time_step
+        output_frames.append(mag * np.exp(1j * phase_acc))
+
+        last_phase = phase
+        frame_index += time_step
+
+    output_stft = np.array(output_frames)
+    return istft(output_stft, pad, frame_size, hop_size)
+
+def phase_vocoder_pitch_shift(
+    audio: np.ndarray,
+    semitones: float,
+    frame_size: int = 2048,
+    hop_size: int = 512,
+):
+    """
+    Pitch shift using phase vocoder.
+    Preserves duration.
+    """
+    ratio = semitones_to_ratio(semitones)
+
+    # Step 1: time-stretch by inverse ratio
+    stretched = phase_vocoder_time_stretch(
+        audio,
+        stretch=1.0 / ratio,
+        frame_size=frame_size,
+        hop_size=hop_size,
+    )
+
+    # Step 2: resample back to original length
+    num_samples = audio.shape[0]
+    indices = np.linspace(0, len(stretched) - 1, num_samples).astype(int)
+
+    return stretched[indices, :]
+
+def find_peaks(magnitude: np.ndarray):
+    """
+    Simple peak picker.
+    Returns indices of local maxima.
+    """
+    peaks = []
+    for i in range(1, len(magnitude) - 1):
+        if magnitude[i] > magnitude[i - 1] and magnitude[i] > magnitude[i + 1]:
+            peaks.append(i)
+    return np.array(peaks, dtype=int)
+
 
